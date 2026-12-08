@@ -1,6 +1,7 @@
 import hashlib
 import os
 import sqlite3
+import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -136,10 +137,10 @@ async def upload(request: Request, file: UploadFile = File(...)):
     user = current_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    original = file.filename or "upload.bin"
-    stored = original
+    # Keep the student's filename for display only; never use it as a path.
+    original = os.path.basename((file.filename or "").replace("\\", "/")) or "upload.bin"
+    stored = f"{uuid.uuid4().hex}{Path(original).suffix[:16]}"
     dest = UPLOADS / stored
-    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(await file.read())
     with db() as conn:
         conn.execute(
@@ -150,11 +151,24 @@ async def upload(request: Request, file: UploadFile = File(...)):
 
 
 @app.get("/download")
-def download(name: str):
-    path = os.path.join(str(UPLOADS), name)
-    if not os.path.isfile(path):
-        return HTMLResponse("That file is not in the drop.", status_code=404)
-    return FileResponse(path, filename=os.path.basename(name))
+def download(request: Request, name: str):
+    user = current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+    # Only serve files the signed-in user uploaded, looked up in the database.
+    with db() as conn:
+        row = conn.execute(
+            "SELECT stored_name, original_name FROM files WHERE stored_name = ? AND user_id = ?",
+            (name, user["id"]),
+        ).fetchone()
+    not_found = HTMLResponse("That file is not in the drop.", status_code=404)
+    if not row:
+        return not_found
+    root = UPLOADS.resolve()
+    path = (root / row["stored_name"]).resolve()
+    if path.parent != root or not path.is_file():
+        return not_found
+    return FileResponse(path, filename=row["original_name"])
 
 
 @app.get("/health")
